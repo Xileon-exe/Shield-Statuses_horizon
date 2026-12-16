@@ -1,0 +1,76 @@
+id = "shieldstatus"
+name = "Shield Statuses"
+version = "0.1.0"
+description = "Represents shield states using colors & textures"
+authors = ["Xileon-exe"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+ported_from = { id = "shieldstatus", version = "4.2.2", license = "MIT", url = "https://github.com/Walksy/ShieldStatus" }
+
+[native]
+game = "26.3"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+# ItemRenderState::submit lives in horizon-client-lib, which has no replaceable functions, so the
+# mixins target the game-crate functions that submit resolved items for the world (first-person
+# hands, player hands and other entities). HEAD records where the function's vertices start and
+# its RETURN hook tints the shield base-plate vertices it added, by the active display context.
+[[native.mixin]]
+id = "render_begin_lit"
+target = "horizon_client::game::item_draw::Game::submit_item_lit_hdr"
+kind = "HEAD"
+helper = "src/mixins/render_begin.rs"
+bindings = [{ name = "out", ty = "&mut Vec<Vertex>", value = "&mut *out" }]
+
+[[native.mixin]]
+id = "render_tint_lit"
+target = "horizon_client::game::item_draw::Game::submit_item_lit_hdr"
+kind = "RETURN"
+helper = "src/mixins/render_tint.rs"
+bindings = [
+    { name = "value", ty = "()", value = "$value" },
+    { name = "sink", ty = "&mut WorldSink<'_>", value = "$local_mut:sink:0" },
+    { name = "state", ty = "&ItemRenderState", value = "state" },
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+]
+
+# GUI item icons go through horizon-client-lib's item_render::gui::draw, so the mixin wraps
+# draw_item_model: remember where its HUD vertices start and tint the shield base-plate ones.
+[[native.mixin]]
+id = "gui_begin"
+target = "horizon_client::game::item_draw::Game::draw_item_model"
+kind = "HEAD"
+helper = "src/mixins/gui_begin.rs"
+bindings = [{ name = "batch", ty = "&mut HudBatch", value = "&mut *batch" }]
+
+[[native.mixin]]
+id = "gui_tint"
+target = "horizon_client::game::item_draw::Game::draw_item_model"
+kind = "RETURN"
+helper = "src/mixins/gui_tint.rs"
+bindings = [
+    { name = "value", ty = "()", value = "$value" },
+    { name = "batch", ty = "&mut HudBatch", value = "&mut *batch" },
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+]
+
+[[native.mixin]]
+id = "render_begin_unlit"
+target = "horizon_client::game::item_draw::Game::submit_item_unlit"
+kind = "HEAD"
+helper = "src/mixins/render_begin.rs"
+bindings = [{ name = "out", ty = "&mut Vec<Vertex>", value = "&mut *out" }]
+
+[[native.mixin]]
+id = "render_tint_unlit"
+target = "horizon_client::game::item_draw::Game::submit_item_unlit"
+kind = "RETURN"
+helper = "src/mixins/render_tint.rs"
+bindings = [
+    { name = "value", ty = "()", value = "$value" },
+    { name = "sink", ty = "&mut WorldSink<'_>", value = "$local_mut:sink:0" },
+    { name = "state", ty = "&ItemRenderState", value = "state" },
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+]
