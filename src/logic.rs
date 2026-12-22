@@ -5,27 +5,6 @@
 
 pub const MOD_ID: &str = "shieldstatus";
 
-/// Entity event 30 (`SHIELD_DISABLE_STATUS`): a shield was disabled by an axe.
-pub const SHIELD_DISABLE_EVENT: u8 = 30;
-/// Remote cooldowns last 100 ticks, as in WalksyLib's `ShieldStateDataTracker`.
-pub const REMOTE_COOLDOWN_TICKS: u16 = 100;
-/// A target counts as actively blocking for the local axe-attack fallback after 5 use ticks
-/// (`ShieldStateDataTracker.USING_TICKS`).
-pub const ATTACK_BLOCKING_TICKS: i32 = 5;
-
-/// Whether an item id is an axe (the item that disables a raised shield).
-pub fn is_axe(item_id: &str) -> bool {
-    let path = item_id.rsplit(':').next().unwrap_or(item_id);
-    path.ends_with("_axe")
-}
-
-/// The vanilla `minecraft:entity_event` body that disables the shield of `entity_id`:
-/// the entity's network id as a big-endian `i32`, then event byte 30.
-pub fn shield_disable_packet_body(entity_id: u32) -> [u8; 5] {
-    let id = (entity_id as i32).to_be_bytes();
-    [id[0], id[1], id[2], id[3], SHIELD_DISABLE_EVENT]
-}
-
 /// Default colours, stored as `0xRRGGBB` (the same format as the original `WLColor` values
 /// without their opaque alpha channel).
 pub const DEFAULT_ENABLED_COLOR: u32 = 0x00FF00;
@@ -270,6 +249,112 @@ pub fn get_color(
     )
 }
 
+/// Ticks a remote player's shield cooldown lasts after an axe disables it, as in WalksyLib's
+/// `ShieldStateDataTracker`.
+pub const REMOTE_COOLDOWN_TICKS: u16 = 100;
+/// A remote snapshot older than this many ticks is ignored (the entity stopped holding an item
+/// or left the view).
+pub const SNAPSHOT_MAX_AGE: u64 = 4;
+
+/// One remote humanoid's equipment and item-use state, taken from the arm-pose snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteSnapshot {
+    pub tick: u64,
+    pub using_item: bool,
+    pub using_shield_stack: bool,
+    pub holding_usable_shield: bool,
+    pub use_ticks: i32,
+}
+
+/// Remote players' last arm-pose snapshots and shield cooldowns, ticked with the client.
+///
+/// Pure state: the contained hooks feed it and the render hooks only read it, so a missing
+/// snapshot (a player who left, data the server never sent, a tick not yet run) falls back to
+/// the ready colour without any host call while drawing.
+#[derive(Default)]
+pub struct RemoteTracker {
+    tick: u64,
+    snapshots: Vec<(u32, RemoteSnapshot)>,
+    cooldowns: Vec<(u32, u16)>,
+}
+
+impl RemoteTracker {
+    pub const fn new() -> Self {
+        Self {
+            tick: 0,
+            snapshots: Vec::new(),
+            cooldowns: Vec::new(),
+        }
+    }
+
+    /// Advances one client tick: cooldowns count down and stale snapshots are dropped.
+    pub fn tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.cooldowns.retain_mut(|(_, ticks)| {
+            *ticks = ticks.saturating_sub(1);
+            *ticks > 0
+        });
+        self.snapshots
+            .retain(|(_, snapshot)| tick.saturating_sub(snapshot.tick) <= SNAPSHOT_MAX_AGE);
+    }
+
+    /// Records the snapshot taken for `entity_id` at the current tick.
+    pub fn observe(&mut self, entity_id: u32, mut snapshot: RemoteSnapshot) {
+        snapshot.tick = self.tick;
+        if let Some((_, entry)) = self.snapshots.iter_mut().find(|(id, _)| *id == entity_id) {
+            *entry = snapshot;
+        } else {
+            self.snapshots.push((entity_id, snapshot));
+        }
+    }
+
+    /// Starts a full cooldown for `entity_id` (entity status 30, shield disabled by an axe).
+    pub fn disable(&mut self, entity_id: u32) {
+        if let Some((_, ticks)) = self.cooldowns.iter_mut().find(|(id, _)| *id == entity_id) {
+            *ticks = REMOTE_COOLDOWN_TICKS;
+        } else {
+            self.cooldowns.push((entity_id, REMOTE_COOLDOWN_TICKS));
+        }
+    }
+
+    /// The tracked state of another player, or `None` when no fresh snapshot exists (the caller
+    /// then uses the ready state).
+    pub fn state_for(&self, entity_id: u32) -> Option<ShieldState> {
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|(id, _)| *id == entity_id)
+            .map(|(_, snapshot)| *snapshot)?;
+        if self.tick.saturating_sub(snapshot.tick) > SNAPSHOT_MAX_AGE {
+            return None;
+        }
+        let remaining = self
+            .cooldowns
+            .iter()
+            .find(|(id, _)| *id == entity_id)
+            .map_or(0, |(_, ticks)| *ticks);
+        let cooldown_percent = f32::from(remaining) / f32::from(REMOTE_COOLDOWN_TICKS);
+        Some(derive_state(
+            snapshot.using_item,
+            snapshot.using_shield_stack,
+            snapshot.holding_usable_shield,
+            snapshot.use_ticks,
+            cooldown_percent,
+        ))
+    }
+
+    /// The colour for another player from a config and this tracker alone.
+    pub fn tint_for(&self, config: &Config, entity_id: u32) -> Color {
+        get_color(
+            config,
+            false,
+            false,
+            self.state_for(entity_id).unwrap_or_default(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,11 +433,9 @@ mod tests {
 
     #[test]
     fn tint_toggles_fall_back_to_white() {
-        let config = Config {
-            custom_enabled_shield_color: false,
-            custom_disabled_shield_color: false,
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.custom_enabled_shield_color = false;
+        config.custom_disabled_shield_color = false;
         let ready = ShieldState::default();
         assert_eq!(get_color(&config, true, false, ready), Color::WHITE);
         let disabled = ShieldState {
@@ -446,10 +529,8 @@ mod tests {
 
     #[test]
     fn interpolation_fades_from_disabled_to_enabled() {
-        let config = Config {
-            color_interpolation: true,
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.color_interpolation = true;
         // No cooldown: fully enabled.
         assert_eq!(
             get_color(&config, true, false, ShieldState::default()),
@@ -503,12 +584,10 @@ mod tests {
 
     #[test]
     fn interpolation_respects_custom_colors_and_white_fallback() {
-        let mut config = Config {
-            color_interpolation: true,
-            enabled_color: Color::from_rgb(0x0000FF),
-            disabled_color: Color::from_rgb(0xFF0000),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.color_interpolation = true;
+        config.enabled_color = Color::from_rgb(0x0000FF);
+        config.disabled_color = Color::from_rgb(0xFF0000);
         let halfway = ShieldState {
             cooldown: true,
             cooldown_progress: 0.5,
@@ -577,6 +656,116 @@ mod tests {
         state.active
     }
 
+    fn holding_shield() -> RemoteSnapshot {
+        RemoteSnapshot {
+            holding_usable_shield: true,
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    fn blocking_shield() -> RemoteSnapshot {
+        RemoteSnapshot {
+            using_item: true,
+            using_shield_stack: true,
+            holding_usable_shield: true,
+            use_ticks: 10,
+            ..RemoteSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn remote_tracker_colours_others_and_expires_snapshots() {
+        let mut config = Config::default();
+        config.custom_using_shield_color = true;
+        config.using_color = Color::from_rgb(0x00AAFF);
+        let mut tracker = RemoteTracker::new();
+        // No snapshot yet (data not received or player not seen): ready colour.
+        assert_eq!(
+            tracker.tint_for(&config, 7),
+            Color::from_rgb(0x00FF00)
+        );
+        tracker.observe(7, blocking_shield());
+        assert_eq!(tracker.tint_for(&config, 7), Color::from_rgb(0x00AAFF));
+        // Holding without using: ready colour, not active and not rising.
+        tracker.observe(8, holding_shield());
+        assert_eq!(
+            tracker.tint_for(&config, 8),
+            Color::from_rgb(0x00FF00)
+        );
+        // Fresh up to SNAPSHOT_MAX_AGE ticks, stale afterwards.
+        let mut config_ready = config;
+        config_ready.custom_using_shield_color = false;
+        for _ in 0..SNAPSHOT_MAX_AGE {
+            tracker.tick();
+        }
+        assert!(tracker.state_for(7).is_some_and(|state| state.active));
+        tracker.tick();
+        assert!(tracker.state_for(7).is_none());
+        assert_eq!(
+            tracker.tint_for(&config_ready, 7),
+            Color::from_rgb(0x00FF00)
+        );
+        // Observing again refreshes the entry at the current tick.
+        tracker.observe(7, blocking_shield());
+        assert!(tracker.state_for(7).is_some());
+    }
+
+    #[test]
+    fn remote_tracker_disable_cooldown_lasts_100_ticks() {
+        let config = Config::default();
+        let mut tracker = RemoteTracker::new();
+        tracker.observe(3, holding_shield());
+        tracker.observe(4, holding_shield());
+        tracker.disable(3);
+        assert_eq!(tracker.tint_for(&config, 3), Color::from_rgb(0xFF0000));
+        assert_eq!(tracker.tint_for(&config, 4), Color::from_rgb(0x00FF00));
+        for _ in 0..REMOTE_COOLDOWN_TICKS - 1 {
+            tracker.tick();
+            tracker.observe(3, holding_shield());
+        }
+        // One tick left: still disabled.
+        assert_eq!(tracker.tint_for(&config, 3), Color::from_rgb(0xFF0000));
+        tracker.tick();
+        tracker.observe(3, holding_shield());
+        assert_eq!(tracker.tint_for(&config, 3), Color::from_rgb(0x00FF00));
+    }
+
+    #[test]
+    fn remote_tracker_respects_interpolation_and_toggles() {
+        let mut config = Config::default();
+        config.color_interpolation = true;
+        let mut tracker = RemoteTracker::new();
+        tracker.observe(5, holding_shield());
+        tracker.disable(5);
+        // Halfway through the 100-tick cooldown: (128, 128, 0).
+        for _ in 0..50 {
+            tracker.tick();
+            tracker.observe(5, holding_shield());
+        }
+        assert_eq!(
+            tracker.tint_for(&config, 5),
+            Color {
+                r: 128,
+                g: 128,
+                b: 0,
+                a: 255
+            }
+        );
+        // With the disabled tint off, a disabled shield draws untinted, as for the local player.
+        config.custom_disabled_shield_color = false;
+        config.color_interpolation = false;
+        assert_eq!(tracker.tint_for(&config, 5), Color::WHITE);
+        // Enabled again with Shown Players set to Self Only: other players are untinted.
+        config.custom_disabled_shield_color = true;
+        for _ in 0..REMOTE_COOLDOWN_TICKS {
+            tracker.tick();
+            tracker.observe(5, holding_shield());
+        }
+        assert_eq!(tracker.tint_for(&config, 5), Color::from_rgb(0x00FF00));
+        config.shown_players = ShownPlayers::SelfOnly;
+        assert_eq!(tracker.tint_for(&config, 5), Color::WHITE);
+    }
+
     #[test]
     fn derive_state_clamps_progress() {
         let state = derive_state(false, false, false, 0, 0.25);
@@ -586,37 +775,5 @@ mod tests {
         assert_eq!(clamped.cooldown_progress, 1.0);
         let nan = derive_state(false, false, false, 0, f32::NAN);
         assert!(!nan.cooldown);
-    }
-
-    #[test]
-    fn axe_items_are_recognised() {
-        for id in [
-            "minecraft:wooden_axe",
-            "minecraft:stone_axe",
-            "minecraft:iron_axe",
-            "minecraft:golden_axe",
-            "minecraft:diamond_axe",
-            "minecraft:netherite_axe",
-            "example:steel_axe",
-        ] {
-            assert!(is_axe(id), "{id} should count as an axe");
-        }
-        for id in [
-            "minecraft:shield",
-            "minecraft:iron_pickaxe",
-            "minecraft:iron_shovel",
-            "minecraft:iron_sword",
-            "minecraft:axe",
-            "",
-        ] {
-            assert!(!is_axe(id), "{id} should not count as an axe");
-        }
-    }
-
-    #[test]
-    fn shield_disable_packet_body_is_entity_event_30() {
-        assert_eq!(shield_disable_packet_body(0x0102_0304), [1, 2, 3, 4, 30]);
-        assert_eq!(shield_disable_packet_body(42), [0, 0, 0, 42, 30]);
-        assert_eq!(SHIELD_DISABLE_EVENT, 30);
     }
 }

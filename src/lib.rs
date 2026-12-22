@@ -6,23 +6,26 @@
 //! tick; their cooldown comes from the shield-disable entity event (status 30). Rendering goes
 //! through native mixins on the item renderer; this crate holds the settings, the keybind and
 //! the state shared with those mixins.
+//!
+//! Host reads happen only on the client tick and the arm-pose/entity-event hooks, which the
+//! dispatcher contains when the game is outside its World phase. The render hooks
+//! (`render_player_pre`, `render_gui_pre`, `render_hand`) are not contained and read only the
+//! cached settings and trackers below, so a missing server update, a player without the mod or
+//! an out-of-phase frame draws untinted instead of panicking.
 
 mod logic;
 
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use mod_api::{
-    self, ArmPose, ClientAttackTargetEvent, ClientHost, ClientTickPostEvent, ClientboundPlayPacket,
-    EntityEventReceivedEvent, Flow, GetArmPoseEvent, Hand, Hooks, Identifier, ItemResource,
-    KeyRegistration, PlayerShieldDisableEvent, Registrar, RenderGuiPreEvent, RenderHandEvent,
-    RenderPlayerPreEvent, RenderWornEquipmentEvent, ServerHost, SettingSpec, Text,
+    self, ArmPose, ClientHost, ClientTickPostEvent, EntityEventReceivedEvent, Flow, GetArmPoseEvent,
+    Hand, Hooks, ItemResource, KeyRegistration, Registrar, RenderGuiPreEvent, RenderHandEvent,
+    RenderPlayerPreEvent, RenderWornEquipmentEvent, SettingSpec, Text,
 };
 
-use logic::{
-    ATTACK_BLOCKING_TICKS, Color, Config, MOD_ID, REMOTE_COOLDOWN_TICKS, SHIELD_DISABLE_EVENT,
-    ShieldState, ShownPlayers, is_axe, shield_disable_packet_body,
-};
+use logic::{Color, Config, RemoteSnapshot, RemoteTracker, ShieldState, ShownPlayers, MOD_ID};
 
 const SHIELD_ITEM_ID: &str = "minecraft:shield";
 const WHITE_RGB: u32 = 0x00FF_FFFF;
@@ -39,52 +42,14 @@ static CURRENT_PLAYER_TINT: AtomicU32 = AtomicU32::new(WHITE_RGB);
 /// Where the item submission currently being rendered starts in the game's vertex buffer.
 static RENDER_START: AtomicUsize = AtomicUsize::new(0);
 
-/// Count of client ticks, used to age the per-entity remote snapshots.
-static CLIENT_TICK: AtomicU64 = AtomicU64::new(0);
+/// Entity event 30 (`SHIELD_DISABLE_STATUS`): a shield was disabled by an axe.
+const SHIELD_DISABLE_EVENT: u8 = 30;
 
-/// A snapshot older than this many ticks is ignored (the entity stopped holding an item or left).
-const SNAPSHOT_MAX_AGE: u64 = 4;
-
-/// One remote humanoid's equipment and item-use state, taken from the arm-pose snapshot.
-#[derive(Clone, Copy)]
-struct RemoteSnapshot {
-    tick: u64,
-    using_item: bool,
-    using_shield_stack: bool,
-    holding_usable_shield: bool,
-    use_ticks: i32,
-}
-
-/// Latest snapshot for each remote entity id.
-static REMOTE_SNAPSHOTS: Mutex<Vec<(u32, RemoteSnapshot)>> = Mutex::new(Vec::new());
-/// Ticks left of each remote player's shield cooldown, keyed by entity id.
-static REMOTE_COOLDOWNS: Mutex<Vec<(u32, u16)>> = Mutex::new(Vec::new());
-
-fn set_remote_cooldown(entity_id: u32) {
-    let mut cooldowns = REMOTE_COOLDOWNS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, ticks)) = cooldowns
-        .iter_mut()
-        .find(|(entity, _)| *entity == entity_id)
-    {
-        *ticks = REMOTE_COOLDOWN_TICKS;
-    } else {
-        cooldowns.push((entity_id, REMOTE_COOLDOWN_TICKS));
-    }
-}
-
-fn remote_snapshot(entity_id: u32) -> Option<RemoteSnapshot> {
-    let tick = CLIENT_TICK.load(Relaxed);
-    let snapshots = REMOTE_SNAPSHOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let snapshot = snapshots
-        .iter()
-        .find(|(id, _)| *id == entity_id)
-        .map(|(_, snapshot)| *snapshot)?;
-    (tick.saturating_sub(snapshot.tick) <= SNAPSHOT_MAX_AGE).then_some(snapshot)
-}
+/// Settings read on the last tick that saw the mod on; `None` while the mod is off or before
+/// the first tick. The render hooks read only this copy.
+static CACHED_CONFIG: LazyLock<Mutex<Option<Config>>> = LazyLock::new(|| Mutex::new(None));
+/// Remote players' arm-pose snapshots and shield cooldowns, ticked with the client.
+static REMOTE: Mutex<RemoteTracker> = Mutex::new(RemoteTracker::new());
 
 // --- Mixin entry points (called from src/mixins/*.rs) ---------------------------------------
 
@@ -96,25 +61,6 @@ pub fn native_render_begin(len: usize) {
 /// The vertex index recorded before the current item submission.
 pub fn native_render_start() -> usize {
     RENDER_START.load(Relaxed)
-}
-
-/// Server-side shield disable broadcast. The `player_shield_disable` hook covers guests; a
-/// mixin calls this for the local host, whose disable Horizon does not report through the hook.
-/// Watchers get the vanilla shield-disable entity event (30), and an integrated host also
-/// records the cooldown in its own client state.
-pub fn native_server_shield_disable(host: &mut dyn ServerHost, entity: mod_api::EntityRef) {
-    let id = entity.id();
-    set_remote_cooldown(id);
-    let Ok(packet_id) = Identifier::parse("minecraft:entity_event") else {
-        return;
-    };
-    let body = shield_disable_packet_body(id).to_vec();
-    if let Some(viewers) = entity.trackers(&*host) {
-        for viewer in viewers {
-            let packet = ClientboundPlayPacket::new(packet_id.clone(), body.clone());
-            let _ = host.player_send_packet(viewer, packet);
-        }
-    }
 }
 
 /// The `0xRRGGBB` tint for an item display context: 1 = local player (first person), 2 = player
@@ -243,59 +189,31 @@ fn local_state(host: &dyn ClientHost) -> ShieldState {
     )
 }
 
-/// The local player's current shield tint. White when the mod is off, no world is open, or the
-/// settings hide the local player.
-fn local_tint(host: &dyn ClientHost) -> Color {
-    if !host.on(MOD_ID) || host.local_player().is_none() {
+/// The local player's current shield tint from the host. Used on the client tick; the render
+/// hooks read the `LOCAL_TINT` it stores instead.
+fn local_tint(host: &dyn ClientHost, config: Option<&Config>) -> Color {
+    let Some(config) = config.filter(|config| config.mod_enabled) else {
         return Color::WHITE;
-    }
-    let config = read_config(host);
-    if !config.mod_enabled {
-        return Color::WHITE;
-    }
-    logic::get_color(&config, true, false, local_state(host))
-}
-
-/// The state of another player, from the last arm-pose snapshot and the remote cooldown
-/// tracked from shield-disable entity events. `None` when no fresh snapshot exists (the caller
-/// then uses the enabled colour).
-fn remote_state_for(entity_id: u32) -> Option<ShieldState> {
-    let snapshot = remote_snapshot(entity_id)?;
-    let remaining = {
-        let cooldowns = REMOTE_COOLDOWNS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns
-            .iter()
-            .find(|(id, _)| *id == entity_id)
-            .map_or(0, |(_, ticks)| *ticks)
     };
-    let cooldown_percent = f32::from(remaining) / f32::from(REMOTE_COOLDOWN_TICKS);
-    Some(logic::derive_state(
-        snapshot.using_item,
-        snapshot.using_shield_stack,
-        snapshot.holding_usable_shield,
-        snapshot.use_ticks,
-        cooldown_percent,
-    ))
+    if host.local_player().is_none() {
+        return Color::WHITE;
+    }
+    logic::get_color(config, true, false, local_state(host))
 }
 
-/// The tint for any other player: the same colour rules as the local player, using the state
-/// tracked for that entity. With no fresh remote state the enabled colour is used.
-fn other_tint(host: &dyn ClientHost, entity_id: u32) -> Color {
-    if !host.on(MOD_ID) {
-        return Color::WHITE;
+/// The tint for another player: the cached settings and the tracked remote state only, with no
+/// host call. `None` settings (mod off or not read yet) draw untinted.
+fn other_tint(entity_id: u32) -> Color {
+    let config = *CACHED_CONFIG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match config {
+        Some(config) if config.mod_enabled => REMOTE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tint_for(&config, entity_id),
+        _ => Color::WHITE,
     }
-    let config = read_config(host);
-    if !config.mod_enabled {
-        return Color::WHITE;
-    }
-    logic::get_color(
-        &config,
-        false,
-        false,
-        remote_state_for(entity_id).unwrap_or_default(),
-    )
 }
 
 // --- Hooks ----------------------------------------------------------------------------------
@@ -414,27 +332,16 @@ impl Hooks for Mod {
                 )));
             }
         }
-        let tint = local_tint(host);
+        let config = host.on(MOD_ID).then(|| read_config(host));
+        *CACHED_CONFIG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        let tint = local_tint(host, config.as_ref());
         LOCAL_TINT.store(tint.rgb(), Relaxed);
-
-        let tick = CLIENT_TICK.fetch_add(1, Relaxed) + 1;
-        {
-            let mut cooldowns = REMOTE_COOLDOWNS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cooldowns.retain_mut(|(_, ticks)| {
-                *ticks = ticks.saturating_sub(1);
-                *ticks > 0
-            });
-        }
-        {
-            let mut snapshots = REMOTE_SNAPSHOTS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            snapshots.retain(|(_, snapshot)| {
-                tick.saturating_sub(snapshot.tick) <= SNAPSHOT_MAX_AGE
-            });
-        }
+        REMOTE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tick();
     }
 
     /// Called once a tick for each humanoid model that holds an item. The snapshot carries both
@@ -465,24 +372,19 @@ impl Hooks for Mod {
             Some(Hand::Off) => off_shield,
             None => false,
         };
-        let snapshot = RemoteSnapshot {
-            tick: CLIENT_TICK.load(Relaxed),
-            using_item,
-            using_shield_stack,
-            holding_usable_shield,
-            use_ticks: humanoid.ticks_using_item.max(0),
-        };
-        let mut snapshots = REMOTE_SNAPSHOTS
+        REMOTE
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, entry)) = snapshots
-            .iter_mut()
-            .find(|(id, _)| *id == event.entity_id)
-        {
-            *entry = snapshot;
-        } else {
-            snapshots.push((event.entity_id, snapshot));
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observe(
+                event.entity_id,
+                RemoteSnapshot {
+                    using_item,
+                    using_shield_stack,
+                    holding_usable_shield,
+                    use_ticks: humanoid.ticks_using_item.max(0),
+                    ..RemoteSnapshot::default()
+                },
+            );
         None
     }
 
@@ -503,68 +405,23 @@ impl Hooks for Mod {
         {
             return;
         }
-        set_remote_cooldown(id);
+        REMOTE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .disable(id);
     }
 
-    /// Server side: a guest's shield was disabled by an axe. Send entity event 30 to every
-    /// guest tracking that player; the integrated host also sees it through the shared state.
-    fn player_shield_disable(
-        &self,
-        host: &mut dyn ServerHost,
-        event: &mut PlayerShieldDisableEvent<'_>,
-    ) {
-        let Some(player) = host.player(event.player) else {
-            return;
-        };
-        native_server_shield_disable(host, player.entity());
-    }
-
-    /// Client fallback for servers that do not send entity event 30. Like the original's
-    /// `handlePlayerAttack` fallback, a local axe hit on a player who has been blocking with a
-    /// shield starts the 100-tick remote cooldown at once.
-    fn client_attack_target(
-        &self,
-        host: &mut dyn ClientHost,
-        event: &mut ClientAttackTargetEvent<'_>,
-    ) -> Flow {
-        if !host.on(MOD_ID) || !read_config(host).mod_enabled {
-            return Flow::Continue;
-        }
-        let Some(main) = host.local_held_stack(Hand::Main) else {
-            return Flow::Continue;
-        };
-        if !is_axe(&main.item().id(host)) {
-            return Flow::Continue;
-        }
-        for target in event.targets.iter() {
-            let id = target.id();
-            if host
-                .local_player()
-                .is_some_and(|player| player.entity().id() == id)
-            {
-                continue;
-            }
-            let blocking = remote_snapshot(id).is_some_and(|snapshot| {
-                snapshot.using_item
-                    && snapshot.using_shield_stack
-                    && snapshot.use_ticks >= ATTACK_BLOCKING_TICKS
-            });
-            if blocking {
-                set_remote_cooldown(id);
-            }
-        }
-        Flow::Continue
-    }
-
+    /// Reads only the tint cached by `client_tick_post` and the remote tracker: no host call
+    /// runs in this uncontained render hook.
     fn render_player_pre(
         &self,
-        host: &dyn ClientHost,
+        _host: &dyn ClientHost,
         event: &mut RenderPlayerPreEvent<'_>,
     ) -> Flow {
         let tint = if event.who.local {
-            local_tint(host)
+            Color::from_rgb(LOCAL_TINT.load(Relaxed) & 0x00FF_FFFF)
         } else {
-            other_tint(host, event.player.id)
+            other_tint(event.player.id)
         };
         CURRENT_PLAYER_ID.store(u64::from(event.player.id), Relaxed);
         CURRENT_PLAYER_TINT.store(tint.rgb(), Relaxed);
@@ -585,15 +442,13 @@ impl Hooks for Mod {
         ENTITY_TINT.store(tint, Relaxed);
     }
 
-    fn render_gui_pre(&self, host: &dyn ClientHost, _event: &mut RenderGuiPreEvent) -> Flow {
-        let tint = local_tint(host);
-        LOCAL_TINT.store(tint.rgb(), Relaxed);
+    /// The local tint is refreshed by `client_tick_post`; this render hook only reads it.
+    fn render_gui_pre(&self, _host: &dyn ClientHost, _event: &mut RenderGuiPreEvent) -> Flow {
         Flow::Continue
     }
 
-    fn render_hand(&self, host: &dyn ClientHost, _event: &mut RenderHandEvent<'_, '_>) -> Flow {
-        let tint = local_tint(host);
-        LOCAL_TINT.store(tint.rgb(), Relaxed);
+    /// The local tint is refreshed by `client_tick_post`; this render hook only reads it.
+    fn render_hand(&self, _host: &dyn ClientHost, _event: &mut RenderHandEvent<'_, '_>) -> Flow {
         Flow::Continue
     }
 }
