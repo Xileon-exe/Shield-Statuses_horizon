@@ -5,6 +5,27 @@
 
 pub const MOD_ID: &str = "shieldstatus";
 
+/// Entity event 30 (`SHIELD_DISABLE_STATUS`): a shield was disabled by an axe.
+pub const SHIELD_DISABLE_EVENT: u8 = 30;
+/// Remote cooldowns last 100 ticks, as in WalksyLib's `ShieldStateDataTracker`.
+pub const REMOTE_COOLDOWN_TICKS: u16 = 100;
+/// A target counts as actively blocking for the local axe-attack fallback after 5 use ticks
+/// (`ShieldStateDataTracker.USING_TICKS`).
+pub const ATTACK_BLOCKING_TICKS: i32 = 5;
+
+/// Whether an item id is an axe (the item that disables a raised shield).
+pub fn is_axe(item_id: &str) -> bool {
+    let path = item_id.rsplit(':').next().unwrap_or(item_id);
+    path.ends_with("_axe")
+}
+
+/// The vanilla `minecraft:entity_event` body that disables the shield of `entity_id`:
+/// the entity's network id as a big-endian `i32`, then event byte 30.
+pub fn shield_disable_packet_body(entity_id: u32) -> [u8; 5] {
+    let id = (entity_id as i32).to_be_bytes();
+    [id[0], id[1], id[2], id[3], SHIELD_DISABLE_EVENT]
+}
+
 /// Default colours, stored as `0xRRGGBB` (the same format as the original `WLColor` values
 /// without their opaque alpha channel).
 pub const DEFAULT_ENABLED_COLOR: u32 = 0x00FF00;
@@ -327,9 +348,11 @@ mod tests {
 
     #[test]
     fn tint_toggles_fall_back_to_white() {
-        let mut config = Config::default();
-        config.custom_enabled_shield_color = false;
-        config.custom_disabled_shield_color = false;
+        let config = Config {
+            custom_enabled_shield_color: false,
+            custom_disabled_shield_color: false,
+            ..Config::default()
+        };
         let ready = ShieldState::default();
         assert_eq!(get_color(&config, true, false, ready), Color::WHITE);
         let disabled = ShieldState {
@@ -423,8 +446,10 @@ mod tests {
 
     #[test]
     fn interpolation_fades_from_disabled_to_enabled() {
-        let mut config = Config::default();
-        config.color_interpolation = true;
+        let config = Config {
+            color_interpolation: true,
+            ..Config::default()
+        };
         // No cooldown: fully enabled.
         assert_eq!(
             get_color(&config, true, false, ShieldState::default()),
@@ -478,10 +503,12 @@ mod tests {
 
     #[test]
     fn interpolation_respects_custom_colors_and_white_fallback() {
-        let mut config = Config::default();
-        config.color_interpolation = true;
-        config.enabled_color = Color::from_rgb(0x0000FF);
-        config.disabled_color = Color::from_rgb(0xFF0000);
+        let mut config = Config {
+            color_interpolation: true,
+            enabled_color: Color::from_rgb(0x0000FF),
+            disabled_color: Color::from_rgb(0xFF0000),
+            ..Config::default()
+        };
         let halfway = ShieldState {
             cooldown: true,
             cooldown_progress: 0.5,
@@ -559,5 +586,37 @@ mod tests {
         assert_eq!(clamped.cooldown_progress, 1.0);
         let nan = derive_state(false, false, false, 0, f32::NAN);
         assert!(!nan.cooldown);
+    }
+
+    #[test]
+    fn axe_items_are_recognised() {
+        for id in [
+            "minecraft:wooden_axe",
+            "minecraft:stone_axe",
+            "minecraft:iron_axe",
+            "minecraft:golden_axe",
+            "minecraft:diamond_axe",
+            "minecraft:netherite_axe",
+            "example:steel_axe",
+        ] {
+            assert!(is_axe(id), "{id} should count as an axe");
+        }
+        for id in [
+            "minecraft:shield",
+            "minecraft:iron_pickaxe",
+            "minecraft:iron_shovel",
+            "minecraft:iron_sword",
+            "minecraft:axe",
+            "",
+        ] {
+            assert!(!is_axe(id), "{id} should not count as an axe");
+        }
+    }
+
+    #[test]
+    fn shield_disable_packet_body_is_entity_event_30() {
+        assert_eq!(shield_disable_packet_body(0x0102_0304), [1, 2, 3, 4, 30]);
+        assert_eq!(shield_disable_packet_body(42), [0, 0, 0, 42, 30]);
+        assert_eq!(SHIELD_DISABLE_EVENT, 30);
     }
 }

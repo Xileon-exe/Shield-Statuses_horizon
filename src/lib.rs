@@ -13,12 +13,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use mod_api::{
-    self, ArmPose, ClientHost, ClientTickPostEvent, EntityEventReceivedEvent, Flow, GetArmPoseEvent,
-    Hand, Hooks, ItemResource, KeyRegistration, Registrar, RenderGuiPreEvent, RenderHandEvent,
-    RenderPlayerPreEvent, RenderWornEquipmentEvent, SettingSpec, Text,
+    self, ArmPose, ClientAttackTargetEvent, ClientHost, ClientTickPostEvent, ClientboundPlayPacket,
+    EntityEventReceivedEvent, Flow, GetArmPoseEvent, Hand, Hooks, Identifier, ItemResource,
+    KeyRegistration, PlayerShieldDisableEvent, Registrar, RenderGuiPreEvent, RenderHandEvent,
+    RenderPlayerPreEvent, RenderWornEquipmentEvent, ServerHost, SettingSpec, Text,
 };
 
-use logic::{Color, Config, ShieldState, ShownPlayers, MOD_ID};
+use logic::{
+    ATTACK_BLOCKING_TICKS, Color, Config, MOD_ID, REMOTE_COOLDOWN_TICKS, SHIELD_DISABLE_EVENT,
+    ShieldState, ShownPlayers, is_axe, shield_disable_packet_body,
+};
 
 const SHIELD_ITEM_ID: &str = "minecraft:shield";
 const WHITE_RGB: u32 = 0x00FF_FFFF;
@@ -38,10 +42,6 @@ static RENDER_START: AtomicUsize = AtomicUsize::new(0);
 /// Count of client ticks, used to age the per-entity remote snapshots.
 static CLIENT_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// Entity event 30 (`SHIELD_DISABLE_STATUS`): a shield was disabled by an axe.
-const SHIELD_DISABLE_EVENT: u8 = 30;
-/// Remote cooldowns last 100 ticks, as in WalksyLib's `ShieldStateDataTracker`.
-const REMOTE_COOLDOWN_TICKS: u16 = 100;
 /// A snapshot older than this many ticks is ignored (the entity stopped holding an item or left).
 const SNAPSHOT_MAX_AGE: u64 = 4;
 
@@ -60,6 +60,32 @@ static REMOTE_SNAPSHOTS: Mutex<Vec<(u32, RemoteSnapshot)>> = Mutex::new(Vec::new
 /// Ticks left of each remote player's shield cooldown, keyed by entity id.
 static REMOTE_COOLDOWNS: Mutex<Vec<(u32, u16)>> = Mutex::new(Vec::new());
 
+fn set_remote_cooldown(entity_id: u32) {
+    let mut cooldowns = REMOTE_COOLDOWNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, ticks)) = cooldowns
+        .iter_mut()
+        .find(|(entity, _)| *entity == entity_id)
+    {
+        *ticks = REMOTE_COOLDOWN_TICKS;
+    } else {
+        cooldowns.push((entity_id, REMOTE_COOLDOWN_TICKS));
+    }
+}
+
+fn remote_snapshot(entity_id: u32) -> Option<RemoteSnapshot> {
+    let tick = CLIENT_TICK.load(Relaxed);
+    let snapshots = REMOTE_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let snapshot = snapshots
+        .iter()
+        .find(|(id, _)| *id == entity_id)
+        .map(|(_, snapshot)| *snapshot)?;
+    (tick.saturating_sub(snapshot.tick) <= SNAPSHOT_MAX_AGE).then_some(snapshot)
+}
+
 // --- Mixin entry points (called from src/mixins/*.rs) ---------------------------------------
 
 /// Remembers the vertex count before a resolved item is submitted.
@@ -70,6 +96,25 @@ pub fn native_render_begin(len: usize) {
 /// The vertex index recorded before the current item submission.
 pub fn native_render_start() -> usize {
     RENDER_START.load(Relaxed)
+}
+
+/// Server-side shield disable broadcast. The `player_shield_disable` hook covers guests; a
+/// mixin calls this for the local host, whose disable Horizon does not report through the hook.
+/// Watchers get the vanilla shield-disable entity event (30), and an integrated host also
+/// records the cooldown in its own client state.
+pub fn native_server_shield_disable(host: &mut dyn ServerHost, entity: mod_api::EntityRef) {
+    let id = entity.id();
+    set_remote_cooldown(id);
+    let Ok(packet_id) = Identifier::parse("minecraft:entity_event") else {
+        return;
+    };
+    let body = shield_disable_packet_body(id).to_vec();
+    if let Some(viewers) = entity.trackers(&*host) {
+        for viewer in viewers {
+            let packet = ClientboundPlayPacket::new(packet_id.clone(), body.clone());
+            let _ = host.player_send_packet(viewer, packet);
+        }
+    }
 }
 
 /// The `0xRRGGBB` tint for an item display context: 1 = local player (first person), 2 = player
@@ -215,19 +260,7 @@ fn local_tint(host: &dyn ClientHost) -> Color {
 /// tracked from shield-disable entity events. `None` when no fresh snapshot exists (the caller
 /// then uses the enabled colour).
 fn remote_state_for(entity_id: u32) -> Option<ShieldState> {
-    let tick = CLIENT_TICK.load(Relaxed);
-    let snapshot = {
-        let snapshots = REMOTE_SNAPSHOTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        snapshots
-            .iter()
-            .find(|(id, _)| *id == entity_id)
-            .map(|(_, snapshot)| *snapshot)?
-    };
-    if tick.saturating_sub(snapshot.tick) > SNAPSHOT_MAX_AGE {
-        return None;
-    }
+    let snapshot = remote_snapshot(entity_id)?;
     let remaining = {
         let cooldowns = REMOTE_COOLDOWNS
             .lock()
@@ -470,14 +503,57 @@ impl Hooks for Mod {
         {
             return;
         }
-        let mut cooldowns = REMOTE_COOLDOWNS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, ticks)) = cooldowns.iter_mut().find(|(entity, _)| *entity == id) {
-            *ticks = REMOTE_COOLDOWN_TICKS;
-        } else {
-            cooldowns.push((id, REMOTE_COOLDOWN_TICKS));
+        set_remote_cooldown(id);
+    }
+
+    /// Server side: a guest's shield was disabled by an axe. Send entity event 30 to every
+    /// guest tracking that player; the integrated host also sees it through the shared state.
+    fn player_shield_disable(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerShieldDisableEvent<'_>,
+    ) {
+        let Some(player) = host.player(event.player) else {
+            return;
+        };
+        native_server_shield_disable(host, player.entity());
+    }
+
+    /// Client fallback for servers that do not send entity event 30. Like the original's
+    /// `handlePlayerAttack` fallback, a local axe hit on a player who has been blocking with a
+    /// shield starts the 100-tick remote cooldown at once.
+    fn client_attack_target(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut ClientAttackTargetEvent<'_>,
+    ) -> Flow {
+        if !host.on(MOD_ID) || !read_config(host).mod_enabled {
+            return Flow::Continue;
         }
+        let Some(main) = host.local_held_stack(Hand::Main) else {
+            return Flow::Continue;
+        };
+        if !is_axe(&main.item().id(host)) {
+            return Flow::Continue;
+        }
+        for target in event.targets.iter() {
+            let id = target.id();
+            if host
+                .local_player()
+                .is_some_and(|player| player.entity().id() == id)
+            {
+                continue;
+            }
+            let blocking = remote_snapshot(id).is_some_and(|snapshot| {
+                snapshot.using_item
+                    && snapshot.using_shield_stack
+                    && snapshot.use_ticks >= ATTACK_BLOCKING_TICKS
+            });
+            if blocking {
+                set_remote_cooldown(id);
+            }
+        }
+        Flow::Continue
     }
 
     fn render_player_pre(

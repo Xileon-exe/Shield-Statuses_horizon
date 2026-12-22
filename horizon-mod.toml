@@ -1,10 +1,10 @@
 id = "shieldstatus"
 name = "Shield Statuses"
-version = "0.1.0"
+version = "0.1.1"
 description = "Represents shield states using colors & textures"
 authors = ["Xileon-exe"]
 api = "0.2"
-side = "client"
+side = "both"
 capabilities = ["registries"]
 ported_from = { id = "shieldstatus", version = "4.2.2", license = "MIT", url = "https://github.com/Walksy/ShieldStatus" }
 
@@ -17,6 +17,19 @@ mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
 # mixins target the game-crate functions that submit resolved items for the world (first-person
 # hands, player hands and other entities). HEAD records where the function's vertices start and
 # its RETURN hook tints the shield base-plate vertices it added, by the active display context.
+# Horizon reports a shield disable through `player_shield_disable` only for guests. The local
+# host's blocked-by-axe path stops its shield active use in `blocked_by_attacker`; broadcasting
+# before that call covers the host as the disabled player seen by guests.
+[[native.mixin]]
+id = "shield_disable_broadcast"
+target = "horizon_client::game::shield::Game::blocked_by_attacker"
+kind = "BEFORE_CALL"
+selector = "self.stop_active_item_use"
+require = 1
+ordinal = 0
+helper = "src/mixins/shield_disable_broadcast.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
 [[native.mixin]]
 id = "render_begin_lit"
 target = "horizon_client::game::item_draw::Game::submit_item_lit_hdr"
